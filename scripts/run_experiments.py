@@ -1,0 +1,427 @@
+# 📡 free trading signals — daily picks: https://194-242-56-10.sslip.io/m/gh
+"""Orchestrates all experiments and saves the results for the report.
+
+Produces:
+- output/results.pkl  -> complete dictionary (metrics, curves, folds, studies, portfolio).
+- output/data/*.csv   -> readable tables (cross-section, grids, folds, studies).
+
+Covers, end-to-end:
+1. Buy & hold benchmark per instrument.
+2. Cross-section matrix (strategy × instrument × direction) with the default config.
+3. Walk-forward OOS (in-sample -> out-of-sample) for each strategy × instrument.
+4. Conservative vs aggressive profiles of the flagship strategy.
+5. Diversified portfolio of OOS-validated sleeves.
+6. Intraday 80% rule (P&L + traverse-rate diagnostics).
+7. Studies: forward return by day-type, volume divergence.
+8. Cost sensitivity.
+9. Sample volume profile (for the educational chart).
+"""
+
+from __future__ import annotations
+
+import pickle
+import time
+import warnings
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+warnings.filterwarnings("ignore")
+
+from vptrading.analysis.studies import (  # noqa: E402
+    combine_portfolio_returns,
+    day_type_forward_returns,
+    rule80_diagnostics,
+    volume_divergence_study,
+    volume_event_study,
+)
+from vptrading.backtest.costs import COST_MODELS, CostModel  # noqa: E402
+from vptrading.backtest.metrics import compute_metrics  # noqa: E402
+from vptrading.core.composite import rolling_composite_levels  # noqa: E402
+from vptrading.core.profile import build_volume_profile  # noqa: E402
+from vptrading.data import INSTRUMENTS, load_daily, load_intraday  # noqa: E402
+from vptrading.optimization.search import (  # noqa: E402
+    expand_daily_grid,
+    full_sample_grid,
+    metrics_on_window,
+    run_daily_strategy,
+    walk_forward,
+)
+from vptrading.strategies.daily import (  # noqa: E402
+    DailyParams,
+    edge_to_edge_signals,
+    va_breakout_signals,
+    va_reversion_signals,
+    volume_exhaustion_signals,
+)
+from vptrading.strategies.rule80 import Rule80Params, backtest_rule80  # noqa: E402
+
+OUT = Path(__file__).resolve().parents[1] / "output"
+DATA_OUT = OUT / "data"
+OUT.mkdir(exist_ok=True)
+DATA_OUT.mkdir(exist_ok=True)
+
+# Daily strategies: (signal_fn, label, short description, parameter grid, base).
+VP_GRID = {
+    "window": [40, 60, 90, 120],
+    "value_area_pct": [0.70, 0.80],
+    "stop_atr_mult": [1.0, 1.5, 2.5],
+    "max_holding_days": [10, 20, 40],
+}
+BRK_GRID = {
+    "window": [40, 60, 90, 120],
+    "value_area_pct": [0.70, 0.80],
+    "stop_atr_mult": [1.5, 2.5],
+    "target_atr_mult": [2.0, 3.0, 5.0],
+    "max_holding_days": [10, 20, 40],
+}
+EXH_GRID = {
+    "window": [10, 20, 40],
+    "stop_atr_mult": [1.5, 2.0, 3.0],
+    "target_atr_mult": [2.0, 3.0, 5.0],
+    "max_holding_days": [5, 10, 20],
+    "volume_mult": [0.8, 1.0],
+}
+
+STRATEGIES = {
+    "REV": (va_reversion_signals, "POC reversion (fading extremes)", VP_GRID),
+    "E2E": (edge_to_edge_signals, "Edge-to-Edge (edge to edge of the VA)", VP_GRID),
+    "BRK": (va_breakout_signals, "Value Area breakout (initiating activity)", BRK_GRID),
+    "EXH": (volume_exhaustion_signals, "Volume exhaustion (no-supply)", EXH_GRID),
+}
+
+
+def buyhold(df: pd.DataFrame) -> dict:
+    close = df["Close"]
+    daily = close.pct_change().fillna(0.0)
+    curve = (1 + daily).cumprod()
+    years = (df.index[-1] - df.index[0]).days / 365.25
+    cagr = float(curve.iloc[-1] ** (1 / years) - 1)
+    dd = float(((curve / curve.cummax()) - 1).min())
+    sharpe = float(daily.mean() / daily.std() * np.sqrt(252)) if daily.std() > 0 else 0.0
+    return {
+        "total_return_pct": float(curve.iloc[-1] - 1),
+        "cagr_pct": cagr,
+        "max_drawdown_pct": dd,
+        "sharpe": sharpe,
+        "curve": curve,
+        "years": years,
+    }
+
+
+def cross_section(results: dict) -> pd.DataFrame:
+    """Default config per strategy, across all instruments, long+short and long-only."""
+    rows = []
+    for tk, inst in INSTRUMENTS.items():
+        df = load_daily(tk)
+        cm = COST_MODELS[inst.market]
+        for sname, (fn, _, _) in STRATEGIES.items():
+            for ld, sd, dlbl in [(True, True, "L+S"), (True, False, "L")]:
+                base = dict(allow_long=ld, allow_short=sd, trend_filter=(sname != "EXH"))
+                if sname == "EXH":
+                    p = DailyParams(window=20, stop_atr_mult=2.0, target_atr_mult=3.0,
+                                    max_holding_days=10, **base)
+                elif sname == "BRK":
+                    p = DailyParams(window=60, stop_atr_mult=2.0, target_atr_mult=3.0,
+                                    max_holding_days=20, **base)
+                else:
+                    p = DailyParams(window=60, stop_atr_mult=1.5, max_holding_days=15, **base)
+                m = run_daily_strategy(df, fn, p, cost_model=cm, cache_key=tk).metrics
+                row = {"instrument": tk, "market": inst.market, "strategy": sname,
+                       "direction": dlbl}
+                row.update({k: getattr(m, k) for k in
+                            ["n_trades", "win_rate", "expectancy_r", "expectancy_pct",
+                             "profit_factor", "cagr_pct", "sharpe", "max_drawdown_pct"]})
+                rows.append(row)
+    return pd.DataFrame(rows)
+
+
+def run_walkforward(results: dict) -> dict:
+    """Walk-forward OOS long-only for each strategy × instrument."""
+    wf_out: dict = {}
+    for sname, (fn, label, grid) in STRATEGIES.items():
+        wf_out[sname] = {}
+        base = DailyParams(allow_long=True, allow_short=False, trend_filter=(sname != "EXH"))
+        plist = expand_daily_grid(base, grid)
+        for tk, inst in INSTRUMENTS.items():
+            df = load_daily(tk)
+            cm = COST_MODELS[inst.market]
+            wf = walk_forward(df, fn, plist, cost_model=cm, cache_key=tk,
+                              train_years=8, test_years=3, min_trades_is=25)
+            m = wf.oos_metrics
+            curve = (1 + wf.oos_daily_returns).cumprod() if len(wf.oos_daily_returns) else pd.Series(dtype=float)
+            wf_out[sname][tk] = {
+                "label": label,
+                "oos_metrics": m.as_row(),
+                "oos_curve": curve,
+                "oos_daily_returns": wf.oos_daily_returns,
+                "folds": wf.folds,
+                "n_combos": len(plist),
+            }
+            wf.folds.to_csv(DATA_OUT / f"wf_folds_{sname}_{tk.replace('.', '_')}.csv", index=False)
+    return wf_out
+
+
+def flagship_deepdive(results: dict) -> dict:
+    """Flagship deep-dive: full grid on SPY + parameter sensitivity + profiles."""
+    df = load_daily("SPY")
+    cm = COST_MODELS["US"]
+    deep = {}
+
+    # Full EXH long-only grid on SPY (for the sensitivity heatmap).
+    base = DailyParams(allow_long=True, allow_short=False, trend_filter=False)
+    plist = expand_daily_grid(base, EXH_GRID)
+    table, _ = full_sample_grid(df, volume_exhaustion_signals, plist, cost_model=cm, cache_key="SPY")
+    table.to_csv(DATA_OUT / "grid_EXH_SPY.csv", index=False)
+    deep["exh_spy_grid"] = table
+
+    # E2E long-only grid on SPY as well (secondary flagship).
+    base2 = DailyParams(allow_long=True, allow_short=False, trend_filter=True)
+    plist2 = expand_daily_grid(base2, VP_GRID)
+    table2, _ = full_sample_grid(df, edge_to_edge_signals, plist2, cost_model=cm, cache_key="SPY")
+    table2.to_csv(DATA_OUT / "grid_E2E_SPY.csv", index=False)
+    deep["e2e_spy_grid"] = table2
+
+    # Validated (good) config used as the base to isolate the SIZING/risk effect.
+    good = DailyParams(window=20, stop_atr_mult=2.0, target_atr_mult=3.0, max_holding_days=10,
+                       volume_mult=1.0, allow_long=True, allow_short=False, trend_filter=False)
+
+    # Conservative -> aggressive axis = same edge, increasing risk per trade (high max_leverage so
+    # the cap is not the limiting factor; this way risk per trade controls the invested fraction).
+    sizing = {}
+    for label, risk in [("0,5% risco", 0.005), ("1% risco", 0.01),
+                        ("2% risco", 0.02), ("3% risco", 0.03)]:
+        res = run_daily_strategy(df, volume_exhaustion_signals, good, cost_model=cm,
+                                 cache_key="SPY", risk_per_trade=risk, max_leverage=10.0)
+        m = res.metrics
+        sizing[label] = {"risk_per_trade": risk, "metrics": m.as_row(), "curve": m.equity_curve}
+    deep["sizing_sweep"] = sizing
+    deep["good_config"] = good.__dict__.copy()
+
+    # Per-trade return distribution of the base config (for the histogram).
+    base_res = run_daily_strategy(df, volume_exhaustion_signals, good, cost_model=cm,
+                                  cache_key="SPY")
+    deep["flagship_trade_returns"] = [t.return_pct for t in base_res.trades]
+    deep["flagship_curve"] = base_res.metrics.equity_curve
+    deep["flagship_metrics"] = base_res.metrics.as_row()
+
+    # Conservative vs aggressive PARAMETER profiles (both long-only, 1% risk).
+    param_profiles = {
+        "Conservador (stop largo, VA 0,80)": DailyParams(
+            window=20, stop_atr_mult=3.0, target_atr_mult=3.0, max_holding_days=10,
+            volume_mult=1.0, allow_long=True, allow_short=False, trend_filter=False),
+        "Agressivo (stop curto, alvo 5xATR)": DailyParams(
+            window=20, stop_atr_mult=1.5, target_atr_mult=5.0, max_holding_days=20,
+            volume_mult=1.0, allow_long=True, allow_short=False, trend_filter=False),
+    }
+    pprof = {}
+    for name, p in param_profiles.items():
+        m = run_daily_strategy(df, volume_exhaustion_signals, p, cost_model=cm,
+                               cache_key="SPY").metrics
+        pprof[name] = {"params": p.__dict__.copy(), "metrics": m.as_row(), "curve": m.equity_curve}
+    deep["param_profiles"] = pprof
+    return deep
+
+
+def build_portfolio(wf_out: dict) -> dict:
+    """Diversified portfolio: for each instrument, use the best long OOS strategy."""
+    best_sleeves = {}
+    for tk in INSTRUMENTS:
+        best = None
+        for sname in STRATEGIES:
+            m = wf_out[sname][tk]["oos_metrics"]
+            score = m["expectancy_r"] * (m["n_trades"] ** 0.5) if m["n_trades"] >= 15 else -1e9
+            if best is None or score > best[0]:
+                best = (score, sname, wf_out[sname][tk]["oos_daily_returns"], m)
+        best_sleeves[tk] = best
+
+    sleeves_all = {f"{tk}:{b[1]}": b[2] for tk, b in best_sleeves.items() if len(b[2])}
+    sleeves_pos = {
+        f"{tk}:{b[1]}": b[2]
+        for tk, b in best_sleeves.items()
+        if len(b[2]) and b[3]["expectancy_r"] > 0
+    }
+
+    out = {"chosen": {tk: b[1] for tk, b in best_sleeves.items()}}
+    for label, sleeves in [("todos", sleeves_all), ("apenas_positivos_OOS", sleeves_pos)]:
+        if not sleeves:
+            continue
+        ret = combine_portfolio_returns(sleeves)
+        m = compute_metrics([], daily_returns=ret)
+        out[label] = {
+            "sleeves": list(sleeves.keys()),
+            "curve": (1 + ret).cumprod(),
+            "metrics": m.as_row(),
+            "exposure_pct": float((ret != 0).mean()),
+            "daily_returns": ret,
+        }
+
+    # Leverage sweep over the positives-only portfolio (conservative -> aggressive axis).
+    if "apenas_positivos_OOS" in out:
+        base_ret = out["apenas_positivos_OOS"]["daily_returns"]
+        lev_sweep = {}
+        for lev in [1.0, 2.0, 3.0, 5.0]:
+            m = compute_metrics([], daily_returns=base_ret * lev)
+            lev_sweep[f"{lev:.0f}x"] = {
+                "leverage": lev,
+                "metrics": m.as_row(),
+                "curve": (1 + base_ret * lev).cumprod(),
+            }
+        out["leverage_sweep"] = lev_sweep
+    return out
+
+
+def run_rule80(results: dict) -> dict:
+    out = {}
+    for tk, inst in INSTRUMENTS.items():
+        df30 = load_intraday(tk, interval="30m")
+        cm = COST_MODELS[inst.market]
+        res = backtest_rule80(df30, cost_model=cm, p=Rule80Params())
+        out[tk] = {
+            "metrics": res.metrics.as_row(),
+            "diagnostics": rule80_diagnostics(res.trades),
+            "n_sessions": int(df30.index.normalize().nunique()),
+        }
+    return out
+
+
+def run_studies(results: dict) -> dict:
+    day_type = {}
+    divergence = {}
+    for tk in INSTRUMENTS:
+        df = load_daily(tk)
+        dt = day_type_forward_returns(df)
+        dt.to_csv(DATA_OUT / f"daytype_{tk.replace('.', '_')}.csv", index=False)
+        day_type[tk] = dt
+        divergence[tk] = volume_divergence_study(df)
+    return {"day_type": day_type, "divergence": divergence}
+
+
+def cost_sensitivity() -> pd.DataFrame:
+    """How the expectancy of EXH long on SPY varies with the cost level."""
+    df = load_daily("SPY")
+    p = DailyParams(window=20, stop_atr_mult=2.0, target_atr_mult=3.0, max_holding_days=10,
+                    allow_long=True, allow_short=False, trend_filter=False)
+    rows = []
+    for slip in [0.0, 0.0005, 0.001, 0.002, 0.004]:
+        cm = CostModel(commission_pct=0.0, exchange_fee_pct=0.00003, slippage_pct=slip)
+        m = run_daily_strategy(df, volume_exhaustion_signals, p, cost_model=cm, cache_key="SPY").metrics
+        rows.append({"slippage_pct": slip, "round_trip_cost_pct": cm.round_trip_pct(),
+                     "expectancy_pct": m.expectancy_pct, "profit_factor": m.profit_factor,
+                     "cagr_pct": m.cagr_pct, "n_trades": m.n_trades})
+    return pd.DataFrame(rows)
+
+
+def complementary_studies() -> dict:
+    """Complementary studies: volume readings §6, signal candle §7 and resolution §4.3."""
+    out: dict = {}
+
+    # §6 — "raw" volume readings (healthy movement, absorption) per instrument.
+    out["volume_events"] = {tk: volume_event_study(load_daily(tk)) for tk in INSTRUMENTS}
+
+    # §7 — effect of the "signal candle" (volume confirmation) on Edge-to-Edge.
+    conf = {}
+    for tk in ["SPY", "QQQ"]:
+        df = load_daily(tk)
+        cm = COST_MODELS[INSTRUMENTS[tk].market]
+        rows = []
+        for vm in [0.0, 1.2, 1.5, 2.0]:
+            p = DailyParams(window=60, stop_atr_mult=1.5, max_holding_days=15,
+                            allow_long=True, allow_short=False, trend_filter=True, volume_mult=vm)
+            m = run_daily_strategy(df, edge_to_edge_signals, p, cost_model=cm, cache_key=tk).metrics
+            rows.append({"volume_mult": vm, "n_trades": m.n_trades, "win_rate": m.win_rate,
+                         "expectancy_pct": m.expectancy_pct, "profit_factor": m.profit_factor})
+        conf[tk] = pd.DataFrame(rows)
+    out["signal_candle"] = conf
+
+    # §4.3 — robustness to histogram resolution (number of "rows").
+    df = load_daily("SPY")
+    cm = COST_MODELS["US"]
+    rows = []
+    for nb in [40, 80, 160, 400]:
+        p = DailyParams(window=60, n_bins=nb, stop_atr_mult=1.5, max_holding_days=15,
+                        allow_long=True, allow_short=False, trend_filter=True)
+        m = run_daily_strategy(df, edge_to_edge_signals, p, cost_model=cm,
+                               cache_key=f"SPY_nb{nb}").metrics
+        rows.append({"n_bins": nb, "n_trades": m.n_trades, "expectancy_pct": m.expectancy_pct,
+                     "profit_factor": m.profit_factor, "cagr_pct": m.cagr_pct})
+    out["resolution"] = pd.DataFrame(rows)
+    return out
+
+
+def sample_profile() -> dict:
+    """Recent composite volume profile of SPY (for the educational chart)."""
+    df = load_daily("SPY").iloc[-120:]
+    prof = build_volume_profile(df["High"].to_numpy(), df["Low"].to_numpy(),
+                                df["Volume"].to_numpy(), n_bins=80, value_area_pct=0.70)
+    return {
+        "ticker": "SPY",
+        "start": df.index[0],
+        "end": df.index[-1],
+        "price": df["Close"],
+        "bin_centers": prof.bin_centers,
+        "bin_volumes": prof.bin_volumes,
+        "poc": prof.poc,
+        "vah": prof.vah,
+        "val": prof.val,
+        "hvn": prof.hvn_prices,
+        "lvn": prof.lvn_prices,
+    }
+
+
+def main():
+    t0 = time.time()
+    results: dict = {"meta": {"generated_for": "Pedro", "instruments": dict(
+        (tk, {"name": i.name, "market": i.market, "currency": i.currency})
+        for tk, i in INSTRUMENTS.items())}}
+
+    print("[1/9] Buy & hold + data per instrument...")
+    results["instruments"] = {}
+    for tk, inst in INSTRUMENTS.items():
+        df = load_daily(tk)
+        bh = buyhold(df)
+        results["instruments"][tk] = {
+            "name": inst.name, "market": inst.market, "currency": inst.currency,
+            "start": df.index[0], "end": df.index[-1], "n_days": len(df),
+            "buyhold": bh, "price": df["Close"],
+        }
+
+    print("[2/9] Cross-section matrix (strategy × instrument × direction)...")
+    cs = cross_section(results)
+    cs.to_csv(DATA_OUT / "cross_section.csv", index=False)
+    results["cross_section"] = cs
+
+    print("[3/9] Walk-forward OOS (may take a few minutes)...")
+    results["walkforward"] = run_walkforward(results)
+
+    print("[4/9] Flagship deep-dive + conservative/aggressive profiles...")
+    results["flagship"] = flagship_deepdive(results)
+
+    print("[5/9] Diversified portfolio...")
+    results["portfolio"] = build_portfolio(results["walkforward"])
+
+    print("[6/9] 80% rule (intraday 30m)...")
+    results["rule80"] = run_rule80(results)
+
+    print("[7/9] Studies (day-type, divergence)...")
+    results["studies"] = run_studies(results)
+
+    print("[8/9] Cost sensitivity...")
+    cstab = cost_sensitivity()
+    cstab.to_csv(DATA_OUT / "cost_sensitivity.csv", index=False)
+    results["cost_sensitivity"] = cstab
+
+    print("[9/10] Complementary studies (§4.3, §6, §7)...")
+    results["complementary"] = complementary_studies()
+
+    print("[10/10] Sample volume profile...")
+    results["sample_profile"] = sample_profile()
+
+    with open(OUT / "results.pkl", "wb") as f:
+        pickle.dump(results, f)
+    print(f"OK -> {OUT / 'results.pkl'}  ({time.time() - t0:.1f}s)")
+
+
+if __name__ == "__main__":
+    main()
